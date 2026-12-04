@@ -19,9 +19,8 @@ use crate::config::types::RouterConfig;
 /// higher ceiling never fires there.
 pub const DEFAULT_TOKEN_USAGE_CEILING: f64 = 0.8;
 
-/// Default waiting-requests ceiling (summed across DP ranks): the signal that
-/// trips first on the hardware fleet, where the KV pools fill slowly and the
-/// queue forms in front of the engine.
+/// The queue limit used by releases that enabled queue-based protection by default.
+#[deprecated(note = "queue-based overload protection now requires an explicit threshold")]
 pub const DEFAULT_WAITING_REQUESTS: usize = 8;
 
 /// Decision-log branch: every worker selection could have used is overloaded,
@@ -83,9 +82,8 @@ impl OverloadThresholds {
         self.waiting_requests.is_some() || self.token_usage.is_some()
     }
 
-    /// Gateway-level thresholds: the `--worker-overload-*` values, which
-    /// default to [`DEFAULT_WAITING_REQUESTS`] and
-    /// [`DEFAULT_TOKEN_USAGE_CEILING`]. `--disable-worker-overload-protection`
+    /// Gateway-level thresholds use [`DEFAULT_TOKEN_USAGE_CEILING`] by default.
+    /// Waiting requests count only when configured. `--disable-worker-overload-protection`
     /// (`worker_overload_protection: false`) switches both off whatever the
     /// thresholds say; per-worker `overload` blocks still apply on top.
     pub fn from_gateway_config(config: &RouterConfig) -> Self {
@@ -198,18 +196,18 @@ mod tests {
         }
     }
 
-    /// The gateway defaults enable protection on both signals.
     #[test]
-    fn protection_is_on_by_default_on_both_signals() {
+    fn default_overload_protection_ignores_queue_depth_and_enforces_kv_ceiling() {
         let thresholds = OverloadThresholds::from_gateway_config(&RouterConfig::default());
         assert_eq!(
             thresholds,
             OverloadThresholds {
-                waiting_requests: Some(DEFAULT_WAITING_REQUESTS),
+                waiting_requests: None,
                 token_usage: Some(DEFAULT_TOKEN_USAGE_CEILING),
             }
         );
-        assert!(thresholds.is_enabled());
+        assert!(!thresholds.is_overloaded(&response(10_000, 0.79)));
+        assert!(thresholds.is_overloaded(&response(0, DEFAULT_TOKEN_USAGE_CEILING)));
         assert!(!RouterConfig::default().worker_overload_shed);
     }
 
