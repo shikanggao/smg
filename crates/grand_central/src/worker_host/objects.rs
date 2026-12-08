@@ -43,7 +43,7 @@ use smg_worker::{
 use tracing::warn;
 
 #[cfg(feature = "in-process")]
-use super::found::pairing_descriptor;
+use super::found::{left_to_object, lends_images};
 #[cfg(feature = "in-process")]
 use super::members::{EncodeColumns, Members, MembersRing, Stated};
 #[cfg(feature = "in-process")]
@@ -150,6 +150,42 @@ pub(crate) enum HeldRows {
     /// registration's number that another worker of the list is read by
     /// too.
     NoNumber,
+}
+
+/// What a lent list's worker says of its row ([`Objects::row_lent`]).
+#[cfg(feature = "controller")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RowLent {
+    /// The list lends no worker under the id.
+    Absent,
+    /// Another object stands for the row by now, or none: the row was
+    /// written again behind the list, and is no more the row the list's
+    /// pair classes were derived from.
+    Moved,
+    /// The revision of the row the lent object was built from.
+    At(u64),
+}
+
+/// What a put does with the object that another row holds under the put's
+/// URL: the old life of the row's key.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OldLife {
+    /// It ends first, and the row's object is registered under a new id,
+    /// on a running state of its own. A standby's restore is laid so, and
+    /// every write that is no next life of its row's key.
+    Ends,
+    /// It stands until the registry's write lays the row's object in its
+    /// place, with its running state. A key's next life is laid so, at a
+    /// leader's write and at a follower's event: the requests that still
+    /// run on the address count on, and its breaker stands. So is a
+    /// watcher's snapshot laid: its host counts a request on its worker's
+    /// address by a guard, whatever id its controller gives the row.
+    HandsOn,
+    /// [`Self::HandsOn`], and the registry admits the row's object anew in
+    /// that same write: its probes are counted anew and it reads pending,
+    /// unless a drain marks it. A next life that starts pending is laid so
+    /// ([`Objects::put`]). A snapshot's lay is not.
+    HandsOnAnew,
 }
 
 /// What stands, by each of its keys.
@@ -655,9 +691,16 @@ impl<G: Generation> Objects<G> {
     /// had taken out of that world, that its object's end has returned:
     /// the count is let go behind that end, and this read takes it with
     /// it.
+    ///
+    /// A host that places its controller's answer asks it too. Inside the
+    /// write of a key's next life the registry lists the old life's object
+    /// under the next life's entry, and a target is not placed on that one.
     #[cfg_attr(
-        not(any(test, feature = "controller")),
-        expect(dead_code, reason = "a controller's deciding thread asks it")
+        not(any(test, feature = "controller", feature = "follower")),
+        expect(
+            dead_code,
+            reason = "a controller's deciding thread and a follower's placing ask it"
+        )
     )]
     pub(crate) fn leaving(&self) -> bool {
         self.leaving.load(Acquire) != 0
@@ -702,8 +745,11 @@ impl<G: Generation> Objects<G> {
     /// did not register a found row dials that row's worker with them all
     /// the same, where it was started with the same files.
     ///
-    /// A row of any other maker keeps the worker crate's own client. An
-    /// object takes its client at its build: one that stands keeps it.
+    /// A row of any other maker takes none of them. It takes the host's
+    /// own where the host handed those too ([`Self::with_http_clients`]),
+    /// as the stock controller does, and keeps the worker crate's own
+    /// client else. An object takes its client at its build: one that
+    /// stands keeps it.
     #[cfg_attr(
         not(any(test, feature = "controller")),
         expect(dead_code, reason = "the stock controller's holder hands them")
@@ -729,15 +775,41 @@ impl<G: Generation> Objects<G> {
     /// follows a list it did not write builds this cache with none.
     ///
     /// A gRPC row and a row of the host-local wire keep the worker crate's
-    /// own client, unbuilt. Under the stock controller, a row its own
-    /// discovery made keeps the client that controller builds for such
-    /// rows. An object takes its client at its build: one that stands
-    /// keeps it. Where the cache builds no client, one warning a process
-    /// says so, and each object keeps the worker crate's own.
+    /// own client, unbuilt. A row the host's own discovery made keeps its
+    /// found client where the host handed found clients too: the stock
+    /// controller hands both where its start gave a client identity or a
+    /// CA. An object takes its client at its build: one that stands keeps
+    /// it. Where the cache builds no client, one warning a process says
+    /// so, and each object keeps the worker crate's own.
     #[must_use]
     pub fn with_http_clients(mut self, clients: Arc<WorkerHttpClientCache>) -> Self {
         self.http_clients = Some(clients);
         self
+    }
+
+    /// The host's own HTTP clients, where it handed them
+    /// ([`Self::with_http_clients`]). The stock controller's registrations
+    /// ask them too, so a registration's probe and its row's object hold
+    /// one client.
+    #[cfg(feature = "discovery")]
+    pub(crate) fn http_clients(&self) -> Option<&Arc<WorkerHttpClientCache>> {
+        self.http_clients.as_ref()
+    }
+
+    /// The host's found HTTP clients, where it handed them
+    /// ([`Self::with_found_http_clients`]), for the same asker.
+    #[cfg(feature = "discovery")]
+    pub(crate) fn found_http_clients(&self) -> Option<&Arc<WorkerHttpClientCache>> {
+        self.found_clients.as_ref()
+    }
+
+    /// The connector the host handed for its objects' engine connections
+    /// ([`Self::with_connector`]), where it handed one. A controller's
+    /// registrations ask it too, so a registration's reads of a worker and
+    /// that worker's object dial through one connector.
+    #[cfg(feature = "discovery")]
+    pub(crate) fn connector(&self) -> Option<&Arc<dyn EngineConnector>> {
+        self.connector.as_ref()
     }
 
     /// Build each object with `settings`, the host's own breaker settings:
@@ -884,7 +956,7 @@ impl<G: Generation> Objects<G> {
                 models: stood.models.clone(),
                 ..RowRemainder::of(&row)
             };
-            self.put_beside(&row, self.build_again(&row), beside);
+            self.put_beside(&row, self.build_again(&row), beside, OldLife::Ends);
             // What lays an object in another's place settles the two.
             self.settle_row(store, row.id, row.revision, leads);
             laid += 1;
@@ -975,6 +1047,32 @@ impl<G: Generation> Objects<G> {
             .get(id)
             .filter(|laid| Arc::ptr_eq(&laid.object, object))
             .map(|laid| laid.remainder.standing)
+    }
+
+    /// What the worker `list` lends under the row id `id` says of its row
+    /// ([`RowLent`]): what a pair's lease keeps of its prefill's row, read
+    /// of the object a decision's own generation lends. `place` is where
+    /// the caller holds that worker to stand in the list. The list's facts
+    /// are asked the id at that place, and walked only where the place
+    /// states none or another worker's. Then comes one read of the entry
+    /// under its read lock.
+    #[cfg(feature = "controller")]
+    pub(crate) fn row_lent(&self, list: LentList<'_>, id: WorkerId, place: Option<u32>) -> RowLent {
+        let facts = list.facts.unwrap_or_default();
+        let lent = |fact: &FixedFacts| fact.id == Some(id);
+        let stated = place.map(|place| place as usize);
+        let stated = stated.filter(|&place| facts.get(place).is_some_and(lent));
+        let place = stated.or_else(|| facts.iter().position(lent));
+        let Some(worker) = place.and_then(|place| list.workers.get(place)) else {
+            return RowLent::Absent;
+        };
+        let held = self.held.read();
+        match held.objects.get(&id) {
+            Some((_, laid)) if Arc::ptr_eq(&laid.object, worker) => {
+                RowLent::At(laid.remainder.standing.revision)
+            }
+            _ => RowLent::Moved,
+        }
     }
 
     /// The row the holder holds this very `object` for, found by the
@@ -1227,7 +1325,14 @@ impl<G: Generation> Objects<G> {
     /// of them at every write of the registry. One that no put ended is
     /// dropped behind the lays: no object outlives the cut that dropped
     /// its row.
-    fn reconcile(&self, rows: &[WorkerRow], gone: Vec<WorkerId>) {
+    ///
+    /// `old` says what that put does with the row that went
+    /// ([`OldLife`]). Under a watcher's snapshot its object stays until the
+    /// registry's write lays the new row's in its place, with its running
+    /// state: a request in flight at the address still counts on the
+    /// object that stands, and the registry removes nothing. A row this
+    /// host does not dial stands alone as before, and the object leaves.
+    fn reconcile(&self, rows: &[WorkerRow], gone: Vec<WorkerId>, old: OldLife) {
         let taken: HashSet<&str> = if gone.is_empty() {
             HashSet::new()
         } else {
@@ -1247,7 +1352,7 @@ impl<G: Generation> Objects<G> {
                     self.restate(row);
                 }
             } else {
-                self.lay(row);
+                self.lay(row, old);
             }
         }
         for id in replaced {
@@ -1432,9 +1537,10 @@ impl<G: Generation> Objects<G> {
         self.held.write().leave(id);
     }
 
-    /// Lay `row`'s object: one built from the row.
-    fn lay(&self, row: &WorkerRow) {
-        self.put(row, self.build(row));
+    /// Lay `row`'s object: one built from the row. `old` is the put's
+    /// word on an object another row holds under the URL.
+    fn lay(&self, row: &WorkerRow, old: OldLife) {
+        self.put_beside(row, self.build(row), RowRemainder::of(row), old);
     }
 
     /// State the entry of the object that stands for `row` again, from the
@@ -1610,9 +1716,33 @@ impl<G: Generation> Objects<G> {
     /// Put `object` in the registry as `row`'s: registered under a new id
     /// where the row's URL holds no object, else in the place of the one
     /// that stands there, under its id and with its running state. An
-    /// object another row holds under the URL is dropped first: a row takes
-    /// the place of its own object alone. Where the registry holds nothing
-    /// under the URL by then, the object is registered under a new id.
+    /// object another row holds under the URL goes by `old` ([`OldLife`]).
+    /// A key's next life takes its place too: the row's id is new, and the
+    /// object stands under the id the registry gave the address. Under
+    /// every other write it is dropped first: a row takes the place of its
+    /// own object alone. Where the registry holds nothing under the URL by
+    /// then, the object is registered under a new id.
+    ///
+    /// The object a next life is laid in the place of hands it its status
+    /// and its probe counts with the running state. So a next life that
+    /// starts pending is admitted anew in the registry's own write
+    /// ([`OldLife::HandsOnAnew`]). Under the standing object's mutation
+    /// lock its probes are counted anew and it reads pending, unless a
+    /// drain marks it, and the replacement the registry tells reads so. A
+    /// drain's mark that the row does not tell is cleared in that write
+    /// too, with no event, as at every hand-on ([`Self::put_beside`]). No
+    /// probe of the old life lands between: the two are one write, and
+    /// from it on such a probe's outcome is stale. The requests that run
+    /// on the address and its breaker stand. Whether the next life starts
+    /// pending is read off the object as it was built.
+    ///
+    /// The store's rule starts another worker's next life pending, and one
+    /// behind a drain. The same worker's next life starts in the status
+    /// that stood: where that is not pending it is laid as it was handed,
+    /// and its counts stand, as under a row changed in place. The writer
+    /// lays the status the row tells behind this put once more
+    /// ([`Self::copy_status`]), as the store's word. The store's table is
+    /// told nothing here: it holds the next life's row already.
     ///
     /// A row holds one object. Where the row's own object stands under
     /// another URL, that one is dropped first too. A cut that names an id
@@ -1636,24 +1766,54 @@ impl<G: Generation> Objects<G> {
     /// registry says it did not hand the running state on (its warning
     /// line), a lease booked between the two writes stays on the standing
     /// object's count for its life.
-    fn put(&self, row: &WorkerRow, object: Arc<dyn Worker>) {
-        self.put_beside(row, object, RowRemainder::of(row));
+    fn put(&self, row: &WorkerRow, object: Arc<dyn Worker>, old: OldLife) {
+        // Read off the object as built: behind the registry's write it
+        // reads the status it was handed.
+        let anew = old == OldLife::HandsOn && object.status() == ObjectStatus::Pending;
+        let old = if anew { OldLife::HandsOnAnew } else { old };
+        self.put_beside(row, object, RowRemainder::of(row), old);
     }
 
     /// [`Self::put`] with what the entry keeps beside the object handed
     /// in: `beside`. A put behind a write of the row states it of that
     /// row. A lay that writes no row hands the standing entry's own
     /// statement of the models ([`Self::state_overload_switch`]).
-    fn put_beside(&self, row: &WorkerRow, object: Arc<dyn Worker>, beside: RowRemainder) {
+    ///
+    /// `old` says what the put does with an object another row holds
+    /// under the URL ([`OldLife`]). Where that object stays, its entry
+    /// alone leaves here. The put then finds an object the holder holds no
+    /// entry for, and the registry's write lays `object` in its place.
+    /// That write is the one a registration of the URL makes: a removal's
+    /// drain of the old row's object does not take the new row's with it.
+    /// A row that tells `Draining` itself is written as every other put
+    /// is: the mark stands. `object` takes the standing status with the
+    /// running state, so a status the row tells anew is told behind the
+    /// replacement, by the writer of the row's status. A next life admitted
+    /// anew ([`OldLife::HandsOnAnew`]) reads pending in the registry's own
+    /// write, by the registration that starts a worker anew.
+    fn put_beside(
+        &self,
+        row: &WorkerRow,
+        object: Arc<dyn Worker>,
+        beside: RowRemainder,
+        old: OldLife,
+    ) {
         // The id first, then the entry, then the registry's write: its
         // event finds the entry.
         let mut id = self.registry.reserve_id_for_url(&row.facts.key);
         // A key's next life finds its old life's object under the URL:
-        // that one leaves first.
+        // that one leaves first, or its entry alone where it hands its
+        // running state on.
         let others = |other: &RowRevision| other.row != row.id;
+        let mut handed = None;
         if let Some(other) = self.standing(&id).filter(others) {
-            self.end(other.row);
-            id = self.registry.reserve_id_for_url(&row.facts.key);
+            if old == OldLife::Ends {
+                self.end(other.row);
+                id = self.registry.reserve_id_for_url(&row.facts.key);
+            } else {
+                handed = self.object_of(other.row);
+                self.held.write().leave(other.row);
+            }
         }
         // A row this host does not dial stands as its entry alone.
         if !self.dials_row(row.facts.reachable_from) {
@@ -1706,13 +1866,32 @@ impl<G: Generation> Objects<G> {
             };
             entries.replace(row.id, Some((id.clone(), first)))
         };
-        self.registry.register_or_replace(Arc::clone(&object));
+        // A drain's mark the row does not tell is cleared: it is a
+        // removal's, pinned to the object laid over. A row its controller
+        // tells draining keeps the shared status as it stands, so no
+        // status is told of it. A next life admitted anew is registered as
+        // another worker: the registry counts its probes anew and lays
+        // pending under the lock of its replacement.
+        let told_draining = object.status() == ObjectStatus::Draining;
+        let clear_drain = handed.is_some() && !told_draining;
+        let laid_over = Arc::clone(&object);
+        if old == OldLife::HandsOnAnew {
+            self.registry
+                .register_or_replace_starting_anew(laid_over, clear_drain);
+        } else if clear_drain {
+            self.registry.register_or_replace_clearing_drain(laid_over);
+        } else {
+            self.registry.register_or_replace(laid_over);
+        }
         // The status the object stands in behind the registry's write: the
         // one it was built in, or the one it took from an object it was
         // laid in the place of. A word that names another is dated here.
         self.date_status(&id, object.revision(), Since::follow);
         if let Some(standing) = &standing {
             self.release_verdict(&standing.object, &object);
+        }
+        if let Some(handed) = &handed {
+            self.release_verdict(handed, &object);
         }
         if standing.is_some() || left.is_some() {
             // Behind the registry's write the object counts on the running
@@ -2001,6 +2180,9 @@ impl Objects<Members> {
     /// What the holder's rows say of each of `members`, in their order:
     /// whether the worker takes images, the row's id, what the worker
     /// states for a request's hard demands, and who can dial the worker.
+    /// Whether it takes images is its row's word, but for a decode of a
+    /// runtime that a gateway's own encode stage holds to no such word:
+    /// that decode is lent as one that takes images ([`lends_images`]).
     /// Whether it takes a realtime session is asked of its object, by the
     /// worker crate's own test: no row states that fact beside its labels.
     /// `None` for a member the holder holds no row's object for, which is
@@ -2019,7 +2201,11 @@ impl Objects<Members> {
             }
             laid.map(|laid| Stated {
                 facts: FixedFacts {
-                    vision: laid.remainder.vision,
+                    vision: lends_images(
+                        *member.worker_type(),
+                        member.metadata().spec.runtime_type,
+                        laid.remainder.vision,
+                    ),
                     id: Some(laid.remainder.standing.row),
                     // What the row states (`demands_of`), but for one fact
                     // no registration's block states: whether the worker
@@ -2048,15 +2234,22 @@ impl Objects<Members> {
     /// ([`PairClasses::derive`]), over one member for each lent worker,
     /// made of what the worker's row states: its wires, its engine kind and
     /// its pairing descriptor. A row that states no descriptor is read by
-    /// what its worker object offers a partner ([`pairing_descriptor`]):
-    /// the object was built of the row, so those are the pairing facts of
-    /// the row's labels and engine kind, as a gateway reads them of its
-    /// own worker. A controller's door lays no descriptor in a row, so its
-    /// workers pair by their labels. A lent worker whose row's object was
-    /// replaced or ended before a set is derived pairs with nobody in that
-    /// set: class `0`. A set that stands is not derived again for a worker
-    /// that goes later. The generation is the registry's old one by then,
-    /// and its classes stand as its lists do.
+    /// what its worker object offers a partner
+    /// ([`pairing_descriptor`](super::pairing_descriptor)): the object was
+    /// built of the row, so those are the pairing facts of the row's labels
+    /// and engine kind, as a gateway reads them of its own worker. A
+    /// descriptor a row states is read whole, with one exception. The
+    /// prepared-input contract is read of the worker object alone: where
+    /// the object states none the worker has none, whatever its row's
+    /// descriptor states. So a descriptor can neither hide, replace nor
+    /// outlive the contract its worker states. A controller's door lays
+    /// no descriptor in a row, so its workers pair by their labels.
+    ///
+    /// A lent worker whose row's object was replaced or ended before a set
+    /// is derived pairs with nobody in that set: class `0`. A set that
+    /// stands is not derived again for a worker that goes later. The
+    /// generation is the registry's old one by then, and its classes stand
+    /// as its lists do.
     ///
     /// The rule is handed a row's engine kind as the worker crate reads
     /// the name, and as the row wrote it where that crate does not know
@@ -2088,14 +2281,15 @@ impl Objects<Members> {
     /// object stands, no member is made and the rule does not run, and
     /// every worker of both lists takes class `0`.
     fn derive_pairs(&self, generation: &Members, mode: Pairing) -> PartnerClasses {
-        /// A row as the rule reads it: by the descriptor it states, else by
-        /// `own`, what its worker object offers a partner, and by its engine
-        /// kind as [`runtime`] hands it.
+        /// A row as the rule reads it: by `own`, what the rule reads of the
+        /// row's worker object in place of the descriptor the row states,
+        /// else by that descriptor, and by its engine kind as [`runtime`]
+        /// hands it.
         fn member<'a>(
             row: &'a Arc<RowRemainder>,
             own: Option<&'a PairingDescriptor>,
         ) -> Member<'a> {
-            let descriptor = row.pairing.as_deref().or(own);
+            let descriptor = own.or(row.pairing.as_deref());
             Member::new(
                 row.standing.row,
                 row.wire_modes,
@@ -2114,18 +2308,17 @@ impl Objects<Members> {
                 Default::default(),
             );
         }
-        // What each lent worker offers by itself, where its row states no
-        // descriptor. The object was built of the row, so these are the
-        // row's labels and engine kind under the worker's own rule.
+        // What the rule reads of each lent worker where a pairing fact is
+        // its object's to state: every fact of a row that states no
+        // descriptor, and the prepared-input contract of every row. The
+        // object was built of the row, so these are the row's labels and
+        // engine kind under the worker's own rule.
         let own = [0, 1].map(|side| {
-            let offered = |(worker, row): (&Arc<dyn Worker>, &Option<Arc<RowRemainder>>)| {
-                let silent = row.as_ref().is_some_and(|row| row.pairing.is_none());
-                silent
-                    .then(|| pairing_descriptor(worker.as_ref()))
-                    .flatten()
+            let read = |(worker, row): (&Arc<dyn Worker>, &Option<Arc<RowRemainder>>)| {
+                left_to_object(row.as_ref()?.pairing.as_deref(), worker.as_ref())
             };
             let side = lists[side].workers.iter().zip(&stated[side]);
-            side.map(offered).collect::<Vec<_>>()
+            side.map(read).collect::<Vec<_>>()
         });
         let members = [0, 1].map(|side| {
             let rows = stated[side].iter().zip(&own[side]);

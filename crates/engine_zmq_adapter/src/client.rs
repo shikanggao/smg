@@ -29,7 +29,7 @@ use engine_zmq_client::{
         vllm::{request::EngineCoreRequest, sampling::EngineCoreSamplingParams, VllmProtocol},
         EngineLoad, EngineProtocol,
     },
-    ConnectedEngine, EngineCount, LoadSignal, StartupBudget,
+    ConnectedEngine, EngineCount, HandshakeConfig, LoadSignal, StartupBudget,
 };
 use futures::StreamExt;
 use llm_tokenizer::traits::Tokenizer;
@@ -358,11 +358,11 @@ pub async fn connect_with_eos(
     model_id: String,
     runtime: RuntimeType,
     handshake: Handshake<'_>,
-    engine_count: impl Into<EngineCount>,
+    handshake_config: impl Into<HandshakeConfig>,
     eos: EosTokenIds,
     startup: impl Into<StartupBudget>,
 ) -> Result<ZmqEngineClient, String> {
-    let engine_count = engine_count.into();
+    let handshake_config = handshake_config.into();
     let (handshake, input, output) = zmq_socket_addresses(base_url, handshake)?;
     ensure_ipc_socket_dir(base_url).await?;
     // ZMQ refuses to bind over an existing ipc socket file, so leftovers from
@@ -383,13 +383,14 @@ pub async fn connect_with_eos(
         }
     }
     tracing::info!(
-        "Binding ZMQ client for worker {base_url} (handshake={handshake}, engines={engine_count:?})"
+        "Binding ZMQ client for worker {base_url} (handshake={handshake}, engines={:?})",
+        handshake_config.engine_count
     );
     ZmqEngineClient::connect(
         &handshake,
         &input,
         &output,
-        engine_count,
+        handshake_config,
         model_id,
         eos,
         runtime,
@@ -665,11 +666,12 @@ impl ZmqEngineClient {
     ///
     /// `input_address`/`output_address` are the data-plane endpoints SMG binds
     /// and the engines connect to (`ipc://` for a same-host engine, `tcp://`
-    /// for engines on other hosts). `engine_count` is the number of DP
-    /// ranks to await ([`EngineCount`]; a plain count is exact). `runtime` selects the wire protocol spoken over the shared
-    /// transport (vLLM EngineCore vs TokenSpeed). `startup` bounds the
-    /// handshake (see [`StartupBudget`]; a plain [`Duration`] is a per-message
-    /// timeout).
+    /// for engines on other hosts). `handshake_config` carries the number of DP
+    /// ranks to await ([`EngineCount`]; a plain count is exact) and optional
+    /// leader `parallel_config` values for `INIT`. `runtime` selects the wire
+    /// protocol spoken over the shared transport (vLLM EngineCore vs
+    /// TokenSpeed). `startup` bounds the handshake (see [`StartupBudget`]; a
+    /// plain [`Duration`] is a per-message timeout).
     #[expect(
         clippy::too_many_arguments,
         reason = "transport constructor: endpoints, engine count, and runtime are all irreducible connection inputs"
@@ -678,7 +680,7 @@ impl ZmqEngineClient {
         handshake_address: &str,
         input_address: &str,
         output_address: &str,
-        engine_count: impl Into<EngineCount>,
+        handshake_config: impl Into<HandshakeConfig>,
         model_id: String,
         eos: EosTokenIds,
         runtime: RuntimeType,
@@ -697,7 +699,7 @@ impl ZmqEngineClient {
 
         let transport = connect_handshake(
             handshake_address,
-            engine_count,
+            handshake_config,
             input_address,
             output_address,
             startup,
@@ -1237,7 +1239,7 @@ impl ZmqEngineClient {
         let last = subs.len().saturating_sub(1);
         let mut media = Some(media);
         let mut streams = Vec::new();
-        for (index, sub) in subs.into_iter().enumerate() {
+        for (index, sub) in subs.enumerate() {
             // The last choice takes the translated media; the others share it.
             let sub_media = if index == last {
                 media.take()
@@ -1447,7 +1449,7 @@ impl ZmqEngineClient {
         // Sub-streams submitted before a mid-loop failure are dropped with the
         // error, which auto-aborts their engine-side requests.
         let mut streams = Vec::new();
-        for (index, sub) in fan_out_tokenspeed_requests(req).into_iter().enumerate() {
+        for (index, sub) in fan_out_tokenspeed_requests(req).enumerate() {
             let request = translate_request_tokenspeed_for(sub, &connection)
                 .map_err(tonic::Status::invalid_argument)?;
             let usage = match session {
@@ -1632,7 +1634,7 @@ impl ZmqEngineClient {
         let mut streams = Vec::new();
         // Fan-out clones share identical media; cache only within this request.
         let mut shared_hashes = None;
-        for (index, sub) in fan_out_sglang_requests(req).into_iter().enumerate() {
+        for (index, sub) in fan_out_sglang_requests(req).enumerate() {
             let media_refs = sub.mm_inputs.as_deref().and_then(encode_media_refs);
             let mut request = translate_request_sglang(sub, &connection)
                 .map_err(tonic::Status::invalid_argument)?;
@@ -1788,7 +1790,7 @@ impl ZmqEngineClient {
             .map_err(constraint_refused_status)?;
         let max_model_len = self.prompt_bound()?;
         let mut streams = Vec::new();
-        for (index, sub) in fan_out_trtllm_requests(req).into_iter().enumerate() {
+        for (index, sub) in fan_out_trtllm_requests(req).enumerate() {
             let mut request = translate_request_trtllm(sub, max_model_len)
                 .map_err(tonic::Status::invalid_argument)?;
             request.trace_headers.clone_from(&trace_headers);

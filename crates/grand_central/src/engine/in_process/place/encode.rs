@@ -25,7 +25,7 @@
 //! within them.
 //!
 //! The engine's entry for an encode request decides the pair and each
-//! item's encoder in one call ([`Loaded::decide_encode_at`]). The
+//! item's encoder in one call ([`Loaded::decide_encode_into`]). The
 //! targets of its pick share one prefill, and an item's encoder hands to
 //! that prefill. So the pair's targets are walked as a pair's are
 //! ([`sides`]), and the encoders stand beside whichever is taken.
@@ -59,18 +59,20 @@
 
 use std::{
     cell::{Cell, OnceCell, RefCell},
+    mem,
     sync::Arc,
     time::Instant,
 };
 
 use super::{
     pair::{self, decode_label_under, sides, under_canary},
-    raise, ready, walk, Call, Made, PlaceRequest, Unplaced,
+    raise, ready, states_key_read, walk, Call, Made, PlaceRequest, Unplaced,
 };
 use crate::{
     engine::{
+        decision_engine::DecisionRefused,
         framework::{EncodeItems, EncodePlaced, PAIR_CANARIES},
-        in_process::Loaded,
+        in_process::{made::Answered, Loaded},
         prefills_full, EncodeLists, PairLists, WorkerLists,
     },
     tracking::{Encoders, Placement},
@@ -81,6 +83,37 @@ thread_local! {
     /// is kept: beside its lease's guard, a placement allocates for the
     /// encoders it names alone.
     pub(super) static PLACED: RefCell<EncodePlaced> = RefCell::new(EncodePlaced::new());
+
+    /// The room of what an ask's decision is answered on its encoders
+    /// ([`Answered`]). The first answer of a decision takes it ([`room`])
+    /// and the ask puts it back ([`Kept`]): a decision that is answered
+    /// allocates no list once the room has grown to the most encoders one
+    /// decision of the thread asked of. A decision that is answered on no
+    /// encoder takes no room.
+    static ANSWERS: Cell<Vec<(u32, bool)>> = const { Cell::new(Vec::new()) };
+}
+
+/// The thread's room with no answer in it, for the first answer of one
+/// ask's decision ([`ANSWERS`]). An ask made while its thread ends finds
+/// the room gone and takes a list of its own.
+pub(super) fn room() -> Vec<(u32, bool)> {
+    let mut room = ANSWERS.try_with(Cell::take).unwrap_or_default();
+    room.clear();
+    room
+}
+
+/// What one ask's decision was answered on its encoders. Let go on any
+/// road of the ask, it puts a list that holds room back for the thread's
+/// next decision. A decision that was answered on no encoder holds none.
+struct Kept(Answered);
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        if self.0 .0.capacity() != 0 {
+            let room = mem::take(&mut self.0 .0);
+            let _ = ANSWERS.try_with(|kept| kept.set(room));
+        }
+    }
 }
 
 /// One ask of `call` for an encode request over `lists`, the three lists
@@ -95,7 +128,10 @@ thread_local! {
 /// The placement names the request's routing value, the profile of its
 /// decode side by its label, and each item's encoder. For a pair its
 /// binding's canary took, the label is the canary's profile of the decode
-/// side, as a pair's is ([`decode_label_under`]).
+/// side, as a pair's is ([`decode_label_under`]). Under a spec a binding
+/// of which matches by a request's estimated uncached tokens, the
+/// placement keeps the call's one count for its decode decided again, as
+/// a pair's does.
 ///
 /// `None` where an item's encoder cannot be sent to, or no target of the
 /// pair holds. The decision is then given up by name, and each worker that
@@ -167,6 +203,9 @@ fn asked<'a, const RULE: bool, const TURNLESS: bool>(
     // call, and is given what that call has left.
     let mut made = Made {
         lists: lent,
+        // The number of a request named on its decode side alone, which
+        // each decision of the call counts behind the prefill it picks.
+        named_decode: call.named_decode,
         budget_micros: call.left(request)?,
         ..Made::asked(engine, request, call)
     };
@@ -180,21 +219,40 @@ fn asked<'a, const RULE: bool, const TURNLESS: bool>(
     // thread's buffers, as a pair's does ([`pair::ask`]): the walk behind
     // it runs under none.
     let _word = TURNLESS.then(|| pair::turnless_for(engine, request));
-    let decided = engine.decide_encode_at(&made, items, placed, clock, Some(&made));
+    // The answer's room is this ask's own, as a pair's is ([`pair::ask`]):
+    // the decision writes it there, and the walk reads it there. Handed
+    // back as a value, the answer was copied whole at each of its three
+    // moves to this ask: 27 to 29 instructions more a request than a
+    // decision that answered a value, counted with Callgrind.
+    let mut whole = None;
+    let decided = engine.decide_encode_into(&made, items, placed, clock, Some(&made), &mut whole);
+    // What the decision was answered on the encoders it asked of. Taken
+    // here, so that every road of this ask puts back the room that its
+    // first answer took ([`Kept`]).
+    let answered = Kept(made.encoders.take());
     // The route's rule panicked inside the decision, at the question of
     // where the prompt goes: the panic is the caller's, as a pair's is.
     if let Some(panic) = made.panicked.take() {
         // An encode decision is whole: no place answers it.
-        raise(engine.object, panic, decided.ok(), Ok((None, dated.get())));
+        let alone = decided.map(|()| (None, dated.get()));
+        raise(engine.object, panic, whole, alone);
     }
-    let (decided, later) = decided.map_err(Unplaced::Refused)?;
+    // The word on the request's key is stated where the walk makes the
+    // placement's guard, off the maker's own cell ([`states_key_read`]).
+    // The cell is borrowed here, ahead of the call's list of misses: the
+    // maker borrows that list.
+    let from = &made.key_from;
+    let states = |guard: &mut _| states_key_read(engine, request, guard, from);
+    decided.map_err(Unplaced::Refused)?;
+    // A decision that was made wrote its answer.
+    let Some((decided, later)) = &whole else {
+        return Err(Unplaced::Refused(DecisionRefused::Faulted));
+    };
     let (key, kept) = (made.key(), [made.sent.get(), made.decodes.get()]);
     // One test under a spec no pair binding of which names a canary. Under
     // any other the decision says whether the canary took its pair.
     let named = engine.document.spec.engine().seat_flags() & PAIR_CANARIES != 0;
-    let canary = named && under_canary(Some(&decided));
-    // What the decision was answered on the encoders it asked of.
-    let answered = made.encoders.take();
+    let canary = named && under_canary(Some(decided));
     if prefills_full(&decided.decision) {
         return Err(Unplaced::PrefillsFull);
     }
@@ -207,7 +265,7 @@ fn asked<'a, const RULE: bool, const TURNLESS: bool>(
         let mut down = Vec::new();
         for encoder in placed.encoders() {
             let worker = lists.encoders.workers.get(encoder.position as usize);
-            let held = answered.answer(encoder.position);
+            let held = answered.0.answer(encoder.position);
             match worker.filter(|worker| held.unwrap_or_else(|| ready(worker.as_ref()))) {
                 Some(worker) => workers.push(Arc::clone(worker)),
                 None => down.push(encoder.id),
@@ -226,16 +284,25 @@ fn asked<'a, const RULE: bool, const TURNLESS: bool>(
     let past_encoder = Cell::new(false);
     // An encode request's pick is always leased: no send is owed apart.
     let (missed, no_send) = (&mut call.missed, |_| Encoders::default());
-    let mut taken = walk(engine, &decided, later, now, missed, no_send, |target| {
-        let (_, down) = read.get_or_init(&encoders);
-        let sides = sides::<RULE>(request, &lists.pair, target, &kept)?;
-        if down.is_empty() {
-            Ok(sides)
-        } else {
-            past_encoder.set(true);
-            Err([None; 2])
-        }
-    });
+    let mut taken = walk(
+        engine,
+        decided,
+        *later,
+        now,
+        missed,
+        no_send,
+        states,
+        |target| {
+            let (_, down) = read.get_or_init(&encoders);
+            let sides = sides::<RULE>(request, &lists.pair, target, &kept)?;
+            if down.is_empty() {
+                Ok(sides)
+            } else {
+                past_encoder.set(true);
+                Err([None; 2])
+            }
+        },
+    );
     call.past_encoder = past_encoder.get();
     let Ok(walked) = &mut taken else {
         return taken;
@@ -250,11 +317,22 @@ fn asked<'a, const RULE: bool, const TURNLESS: bool>(
     // placement is a copy.
     if let Some(placement) = walked {
         placement.routing_key = key;
-        placement.decode_profile = Some(decode_label_under(engine, request, canary));
+        // The lookups by the request state the decode side's word on the
+        // key too, off the same cell, as a pair's do ([`pair::ask`]).
+        let label = decode_label_under(engine, request, call, canary, from, placement);
+        placement.decode_profile = Some(label);
         // A decision that placed no item names no encoder, and allocates
         // nothing for one.
         if !workers.is_empty() {
             placement.encoders = Encoders::named(workers, placed.one());
+        }
+        // Under a spec a binding of which matches by a request's estimated
+        // uncached tokens, the call's one count goes with the pair's lease,
+        // as a pair's does ([`pair::ask`]): the decode decided again states
+        // it. A request under any other spec pays this one test of the
+        // spec's byte.
+        if engine.document.spec.engine().matches_by_estimate() {
+            placement.keep_held_blocks(call.held_taken());
         }
     }
     taken
@@ -341,7 +419,13 @@ fn held_first<'a, const LENT: bool>(
             return held_asks(engine, request, lists, items, kept.held, kept.nobody, call);
         }
     }
-    let ahead = pair::Ahead::of(engine, request, &lists.pair, call);
+    // As a pair's own hold: laid into the instance of a request that lends
+    // no cell, out of line for one that lends one.
+    let ahead = if LENT {
+        pair::Ahead::apart(engine, request, &lists.pair, call)?
+    } else {
+        pair::Ahead::of(engine, request, &lists.pair, call)?
+    };
     if ahead.takes_of_both {
         call.named = super::Named::ByRule;
     }
@@ -494,7 +578,7 @@ pub(super) fn asks<'a, const RULE: bool, const TURNLESS: bool>(
     if call.named == super::Named::Both && shed.is_none() && call.past_encoder {
         return call.again(|call| next(lent, call));
     }
-    pair::again(request, &lists.pair, lent, call, shed, &next)
+    pair::again(engine, request, &lists.pair, lent, call, shed, &next)
 }
 
 /// The `items` a request states, as its call lends them: with the ring
@@ -524,12 +608,56 @@ pub(super) fn three<'a>(
     request: &PlaceRequest<'a>,
     lists: &EncodeLists<'_>,
 ) -> Result<Placement<'a>, Unplaced> {
+    three_in(engine, request, lists, &mut Call::default())
+}
+
+/// [`three`] in `call`, for a caller that holds the request's call: the
+/// placing of a request that names its profile states there the count its
+/// name's lookup took ([`super::overriding`]). Laid into both of its
+/// callers.
+#[inline(always)]
+pub(super) fn three_in<'a>(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'a>,
+    lists: &EncodeLists<'_>,
+    call: &mut Call,
+) -> Result<Placement<'a>, Unplaced> {
     match request.encode {
         Some(items) => {
             let items = ringed(request, items);
-            place(engine, request, lists, items, &mut Call::default())
+            place(engine, request, lists, items, call)
         }
-        // No item stated: the three lists are placed as their pair.
-        None => pair::place(engine, request, &lists.pair, &mut Call::default()),
+        // No item stated: the three lists are placed as their pair. Under
+        // a document a load limit of which reads the encoders' pool, their list
+        // is asked its word first: the pair's road asks its two lists
+        // alone.
+        None if engine.document.load_limits_encoders => {
+            asked_then_paired(engine, request, lists, call)
+        }
+        None => pair::place(engine, request, &lists.pair, call),
     }
+}
+
+/// Three lists with no item under a document a load limit of which reads the
+/// encoders' pool: the encoders' list is asked its word
+/// ([`admitted::encoders_asked`](super::super::admitted::encoders_asked)),
+/// and the lists are then placed as their pair. The list is asked where
+/// the load limits of the request's own model may read that pool, as its
+/// prefills' list says. Out of line: with the ask in its own body,
+/// [`three`] paid 8 instructions more a request with an item under a
+/// document that turns no admission on, counted with Callgrind. A
+/// document with no such load limit now pays one test of its own word on the
+/// road of three lists with no item, and nothing on the other.
+#[inline(never)]
+fn asked_then_paired<'a>(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'a>,
+    lists: &EncodeLists<'_>,
+    call: &mut Call,
+) -> Result<Placement<'a>, Unplaced> {
+    if engine.members_of(lists.pair.prefill).may_gate_encoders() {
+        let encoders = engine.members_of(lists.encoders);
+        super::super::admitted::encoders_asked(engine, encoders, request.model);
+    }
+    pair::place(engine, request, &lists.pair, call)
 }

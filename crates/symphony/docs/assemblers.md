@@ -647,17 +647,9 @@ hex digits before the quote that ends its string (`"\u1"`), which `serde_json` r
 blindly and then asks for more bytes rather than refuse, and which the judge refuses from the
 escape's backslash, whatever follows the quote; no continuation makes such a text JSON.
 
-Ported from `safe_val` and `coerce_value` in `crates/tool_parser/src/parsers/qwen_xml.rs` and from
-`coerce_by_schema_type` and `param_types_for_function` in that crate's `helpers.rs`. Three things
-differ. The first two are how the templates write values and what bellwether's references record:
-
-- A string keeps its text exactly. The old functions trimmed it, and unquoted a value declared
-  `string` that happened to be a JSON string literal, so a search for `"exact phrase"` lost its
-  quotes and a file's contents lost their final newline.
-- JSON keeps the model's bytes. The old functions parsed the value and wrote it again compactly,
-  so `{"a": 1}` reached the client as `{"a":1}`.
-- The old functions had a rule each for `number`, `boolean`, `array` and `object`. Each gave
-  exactly what inference gives, so they are not carried over.
+Strings keep their text exactly, including quotes inside a string and a final newline.
+JSON arguments preserve the bytes the model wrote. Other scalar and collection
+types use the reader's schema-guided inference.
 
 ## The pythonic assembler (`pythonic`)
 
@@ -719,8 +711,9 @@ What the syntax says, and what the assembler does with it:
   `sunny! Enjoy`), so that a tool named and not called keeps its own reason. Such a character
   ends the row before it and leaves as text itself (a `,` or a bracket as the list's wrapping),
   and the whitespace after it is dropped: a sentence it parts is one stretch of text a row, not
-  one stretch. The four pythonic tables share the rule: the list between markers (`olmo3`,
-  `lfm2.5`, `lfm2.5_quoted`) and the turn's bare list once a call opened it (`llama4`).
+  one stretch. The five pythonic tables share the rule: the list between markers (`olmo3`,
+  `lfm2.5`, `lfm2.5_quoted`, `lfm2.5_single_quoted`) and the turn's bare list once a call opened
+  it (`llama4`).
 - **A list bare in the turn** (`Assembler::bare`, which the engine picks for a table no row of
   which enters the arguments state, as it picks the bare JSON list): a `[` is held with the name
   after it until a `(` says it opens a list, or anything else gives it back as content. At the

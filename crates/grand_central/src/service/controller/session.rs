@@ -52,7 +52,11 @@
 //!
 //! The policy document is pushed on the session, for the gateway's own
 //! engine: a gateway decides by itself where no answer comes in time, and
-//! it decides under the document its controller runs. The `Welcome` tells
+//! it decides under the document its controller runs. A request that
+//! states its controller's ticket is not decided so: it keeps the ticket
+//! and asks again. Nor is a first ask of a band that the document holds
+//! under `enforce`: it waits on a ticket of the gateway's own, which keeps
+//! an ask still out, and asks again where none is. The `Welcome` tells
 //! the number of the generation that stands. Behind it the session pushes
 //! that generation's document, whatever number the `Hello` states: a
 //! controller that starts again counts its generations anew, so a number
@@ -73,6 +77,10 @@
 //! told every turn that stands for its gateway: a session before it may
 //! have taken a turn that its stream never carried. A session that a
 //! newer one replaced tells none.
+//!
+//! The leases of a gateway's requests that an arrival named to be put out
+//! are told on its session too, as `Preempt`: behind the turns, and off
+//! the same list ([`tell_named`]).
 //!
 //! The session's loop is polled with the stream it answers on, so no task
 //! outlives its stream: a gateway that stops reading its stream stops its
@@ -96,7 +104,7 @@ use super::{
     gateways::{
         over_kinds, Refused, SessionPlace, SpecAnswer, Vetoed, ANSWER_ERROR_MAX, KINDS_MAX,
     },
-    hello_pages::{KeysRead, Pages},
+    hello_pages::{holds_nothing, KeysRead, Pages},
     principal::Principal,
     service::{LeaseHand, Shared},
     wire::{millis, spec_push},
@@ -524,11 +532,27 @@ async fn session(
     // it is asked ahead of each step. The pages' pins follow the leases,
     // a step at a time too. Ahead of the first step a worker this replica
     // lists under no id of a page is read by the key its page states, in
-    // steps of its own.
+    // steps of its own. The inverse rule comes first, and such a session
+    // releases nothing by it either: it is asked again behind the file's
+    // read and ahead of each release, so no lease that the newer session
+    // dispatched is ended here.
     let mut hand = shared.hand(gateway);
     let (mut leases_restored, mut pins_restored) = (0_u32, 0_u32);
+    // A `Hello` that says it states all its gateway holds, and counts
+    // neither a lease nor a pin: the gateway holds nothing, so each
+    // dispatched side it left on file is released. A `Hello` that counts
+    // nothing and does not say so releases nothing: its gateway may have
+    // cut its list short, or be of a build that never says the word. A
+    // session a newer one replaced releases nothing: it is asked again
+    // behind the file's read and ahead of each release, so no lease that
+    // the newer session dispatched is ended here.
+    if holds_nothing(&hello, protocol) && !seat.replaced() {
+        hand.release_held(|| seat.replaced());
+    }
+    // Behind pages the same word lets their silence on pairs read as none:
+    // a build that says it lists each pair its gateway holds.
     if let Some(pages) = pages.as_mut().filter(|_| !seat.replaced()) {
-        hand.release_unlisted(pages);
+        hand.release_unlisted(pages, hello.resume, || seat.replaced());
         let mut keys = KeysRead::default();
         while !seat.replaced() && hand.follow_keys(pages, &mut keys) {
             tokio::task::yield_now().await;
@@ -648,6 +672,9 @@ async fn session(
                 if !tell_turns(turns.as_deref(), || seat.replaced(), term, answers).await {
                     break Some(replaced());
                 }
+                // The leases that an arrival named to be put out, behind
+                // the turns and under the seat's word of that take.
+                tell_named(shared, turns.as_deref(), term, answers).await;
             }
             () = seat.superseded() => break Some(replaced()),
         }
@@ -712,6 +739,40 @@ async fn tell_turns(
         answers.frame(term, frame).await;
     }
     true
+}
+
+/// Tells the leases of the session's gateway that an arrival named to be
+/// put out ([`Turned::take_named`]): one `Preempt` frame a lease, in the
+/// order they were named, under `term`. The frame states the lease and no
+/// reason. The gateway's host decides: it puts the request out where no
+/// byte of its answer went, and the lease's end says which it was.
+///
+/// The list is the turns' own, so the frames go where the turns go: on a
+/// session of protocol 3 or later. A session older than that is of a build
+/// that reads no such frame.
+///
+/// Its caller told the turns first, under the seat's word
+/// ([`tell_turns`]). A session that a newer one replaces behind that word
+/// may write a frame that reaches no reader. That try is lost: the request
+/// runs on, and nothing names its lease again.
+///
+/// Each frame written counts as a try sent, in the engine's log alone
+/// ([`Shared::named_sent`]).
+async fn tell_named(shared: &Shared, turns: Option<&Turned>, term: u64, answers: &mut Answers) {
+    let Some(turns) = turns else {
+        return;
+    };
+    let named = turns.take_named();
+    if named.is_empty() {
+        return;
+    }
+    let sent = named.len();
+    for lease_id in named {
+        let reason = String::new();
+        let frame = controller_frame::Frame::Preempt(proto::Preempt { lease_id, reason });
+        answers.frame(term, frame).await;
+    }
+    shared.named_sent(sent);
 }
 
 /// The fence's verdict at `now` on a session welcomed under `term`:

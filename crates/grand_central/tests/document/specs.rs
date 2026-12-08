@@ -38,11 +38,11 @@ const DIGESTS: &[(&str, &str)] = &[
         "single-and-overload.yaml",
         "sha256:1f1e532687a3e429a295a48c620043d1acc7fe7555e887530a673a94cb6fcfb3",
     ),
-    // One model's pair binding and its single binding, each with an
-    // admission of its own that is off.
+    // One model's pair binding and its single binding, beside two
+    // admissions that no binding names: both are off.
     (
         "pair-and-single-admissions.yaml",
-        "sha256:29a1f48b2c544817d8a9a0a9e574752f83bb7f8e084597141b65c744877fc2d4",
+        "sha256:ae28e422b157e8a4d075f39e6779129756e6664421ddded3226f670580bfdd20",
     ),
 ];
 

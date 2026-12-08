@@ -101,7 +101,7 @@ async fn loop_of(tool_results: usize, images: bool) -> (u64, usize) {
         .max_payload_size(64 * 1024 * 1024)
         .build_unchecked();
     config.health_check.disable_health_check = true;
-    config.tool_call_parser = Some("qwen".to_string());
+    config.tool_call_parser = Some("qwen3".to_string());
     let tokenizers = Arc::new(TokenizerRegistry::new());
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(
         ScriptedTokenizer::from_chunks(vec![TOOL_CALL.to_string()])
@@ -210,9 +210,9 @@ async fn a_turn_of_the_tool_loop_copies_no_image_text_of_an_earlier_turn() {
 }
 
 /// A turn of a loop over a message with no image allocates under its pin. The
-/// pin bounds the bytes of the whole turn; that such a loop keeps no list of
-/// its messages is held by the lib case
-/// `a_tool_loop_without_an_image_keeps_no_list`.
+/// pin bounds the bytes of the whole turn; that such a loop copies no earlier
+/// text again is held by the lib case
+/// `a_text_tool_loop_whose_requests_come_back_folds_the_new_items_alone`.
 #[tokio::test]
 async fn a_turn_of_a_tool_loop_without_an_image_allocates_under_its_pin() {
     let (a_turn, short, long) = a_later_turn(false).await;

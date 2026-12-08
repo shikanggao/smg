@@ -41,7 +41,8 @@ impl Decided {
                 lease,
                 encode,
                 minted: _,
-            } => decided(id, term, &decision, lease.as_ref(), encode),
+                would_refuse,
+            } => decided(id, term, &decision, lease.as_ref(), encode, would_refuse),
             Self::Frame(frame) => frame,
         }
     }
@@ -608,6 +609,28 @@ fn a_frame_keeps_the_profile_its_request_names_inside_its_range() {
     assert_eq!(refused, Some(Refusal::OutOfRange("named_profile")));
 }
 
+/// The size a frame states of its request's body is kept as it came
+/// (`DecideRequest.body_tokens`): zero for a frame that states none, as
+/// the frame of a host older than the field, and the widest size. It is
+/// kept whatever the frame's phase, and it is no word of the byte few
+/// frames say one of. The count the facts state for the prompt stands
+/// beside it as it came: no size is read for the other.
+#[test]
+fn a_frame_keeps_the_size_its_request_states_of_its_body() {
+    let said = |body_tokens: u32, phase: proto::Phase| {
+        let mut frame = with(|facts| facts.phase = phase.into());
+        frame.body_tokens = body_tokens;
+        let frame = Checked::new(frame).expect("no size is a field out of its range");
+        let count = frame.facts.prompt_tokens;
+        (frame.says_more(), frame.body_tokens(), count)
+    };
+    let single = proto::Phase::Single;
+    assert_eq!(said(0, single), (false, 0, 13));
+    assert_eq!(said(4_096, single), (false, 4_096, 13));
+    assert_eq!(said(7, proto::Phase::Prefill), (false, 7, 13));
+    assert_eq!(said(u32::MAX, single), (false, u32::MAX, 13));
+}
+
 /// A demand as a case's frame states it, each part a value of its own,
 /// and the engine's demand it reads as.
 fn demanded() -> (proto::Demands, Demands) {
@@ -1123,7 +1146,7 @@ fn a_pick_is_its_targets_in_order_with_the_trace_and_no_lease() {
         trace: traced(),
         ..Pick::default()
     });
-    let answer = decided(vec![1, 2], 9, &pick, None, None);
+    let answer = decided(vec![1, 2], 9, &pick, None, None, None);
     assert_eq!(
         (answer.request_id.as_slice(), answer.term),
         (&[1, 2][..], 9)
@@ -1189,11 +1212,11 @@ fn an_encode_requests_pick_carries_each_items_encoder_beside_the_decision() {
         placed: placed.clone(),
     };
     let handed = Some(ItemsPlaced(Box::new(items)));
-    let answer = decided(vec![1], 9, &pick, None, handed);
+    let answer = decided(vec![1], 9, &pick, None, handed, None);
     assert_eq!(answer.encode, Some(placed));
     let (_, _, leases) = carried(answer);
     assert_eq!(leases, 0, "no lease for an encoder");
-    let plain = decided(vec![1], 9, &pick, None, None);
+    let plain = decided(vec![1], 9, &pick, None, None, None);
     assert_eq!(plain.encode, None);
 }
 
@@ -1218,7 +1241,7 @@ fn a_drawn_decisions_trace_says_drew_first_and_carries_no_count() {
         },
         ..Pick::default()
     });
-    let (_, trace, _) = carried(decided(Vec::new(), 1, &pick, None, None));
+    let (_, trace, _) = carried(decided(Vec::new(), 1, &pick, None, None, None));
     let drawn = proto::Trace {
         survivors: None,
         drew_first: true,
@@ -1244,10 +1267,11 @@ fn a_shed_names_its_reason_and_its_stage_and_a_ticket_its_wait() {
             emptied_by: "healthy",
             retry_after_secs: 7,
             wait_allowed: true,
+            amount: None,
             side: None,
             trace: traced(),
         });
-        let (outcome, trace, leases) = carried(decided(Vec::new(), 1, &shed, None, None));
+        let (outcome, trace, leases) = carried(decided(Vec::new(), 1, &shed, None, None, None));
         assert_eq!(
             outcome,
             Outcome::Shed(proto::Shed {
@@ -1255,17 +1279,40 @@ fn a_shed_names_its_reason_and_its_stage_and_a_ticket_its_wait() {
                 emptied_by: "healthy".to_owned(),
                 retry_after_secs: 7,
                 wait_allowed: true,
+                amount: proto::LimitAmount::Unspecified.into(),
             }),
             "{record:?}"
         );
         assert_eq!((trace, leases), (Some(wire_trace()), 0));
     }
+    // A limit's refusal that no retry helps: its name is written as it is,
+    // and its hint of zero as zero.
+    let limited = Decision::Shed(Shed {
+        reason: ShedReason::FlowLimit,
+        emptied_by: decision::ADMISSION_LIMIT,
+        retry_after_secs: 0,
+        wait_allowed: false,
+        amount: None,
+        side: None,
+        trace: traced(),
+    });
+    let (outcome, _, _) = carried(decided(Vec::new(), 1, &limited, None, None, None));
+    assert_eq!(
+        outcome,
+        Outcome::Shed(proto::Shed {
+            reason: proto::ShedReason::FlowLimit.into(),
+            emptied_by: decision::ADMISSION_LIMIT.to_owned(),
+            retry_after_secs: 0,
+            wait_allowed: false,
+            amount: proto::LimitAmount::Unspecified.into(),
+        })
+    );
     let queue = Decision::Queue(Queue {
         ticket: 61,
         max_wait_micros: 62,
         trace: traced(),
     });
-    let (outcome, trace, leases) = carried(decided(Vec::new(), 1, &queue, None, None));
+    let (outcome, trace, leases) = carried(decided(Vec::new(), 1, &queue, None, None, None));
     assert_eq!(
         outcome,
         Outcome::Queue(proto::Queue {
@@ -1274,6 +1321,54 @@ fn a_shed_names_its_reason_and_its_stage_and_a_ticket_its_wait() {
         })
     );
     assert_eq!((trace, leases), (Some(wire_trace()), 0));
+}
+
+/// A limit's shed crosses with the amount that had no room, each amount
+/// under its own value. A shed that names none writes the field's zero
+/// ([`a_shed_names_its_reason_and_its_stage_and_a_ticket_its_wait`]).
+#[test]
+fn a_limits_shed_names_the_amount_with_no_room() {
+    for (amount, wire) in [
+        (
+            decision::LimitAmount::Requests,
+            proto::LimitAmount::Requests,
+        ),
+        (decision::LimitAmount::Tokens, proto::LimitAmount::Tokens),
+        (
+            decision::LimitAmount::OutputTokens,
+            proto::LimitAmount::OutputTokens,
+        ),
+        (
+            decision::LimitAmount::UncachedTokens,
+            proto::LimitAmount::UncachedTokens,
+        ),
+        (
+            decision::LimitAmount::CachedTokens,
+            proto::LimitAmount::CachedTokens,
+        ),
+    ] {
+        let limited = Decision::Shed(Shed {
+            reason: ShedReason::FlowLimit,
+            emptied_by: decision::ADMISSION_LIMIT,
+            retry_after_secs: 9,
+            wait_allowed: false,
+            amount: Some(amount),
+            side: None,
+            trace: traced(),
+        });
+        let (outcome, _, _) = carried(decided(Vec::new(), 1, &limited, None, None, None));
+        assert_eq!(
+            outcome,
+            Outcome::Shed(proto::Shed {
+                reason: proto::ShedReason::FlowLimit.into(),
+                emptied_by: decision::ADMISSION_LIMIT.to_owned(),
+                retry_after_secs: 9,
+                wait_allowed: false,
+                amount: wire.into(),
+            }),
+            "{amount:?}"
+        );
+    }
 }
 
 #[test]

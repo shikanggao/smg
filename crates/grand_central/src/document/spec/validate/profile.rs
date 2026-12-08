@@ -10,14 +10,15 @@
 use std::{cmp::Ordering, sync::Arc};
 
 use super::{
-    above_zero, at_least_one, at_or_above_zero, named_term, unit_interval, At, Named, NamedHold,
-    StageInputs,
+    above_zero,
+    admission::{CAPACITY_LEFT, NO_CAPACITY, UNSET},
+    at_least_one, at_or_above_zero, named_term, unit_interval, At, Named, NamedHold, StageInputs,
 };
 use crate::{
     document::spec::{
         Capacity, ConsistentHashParams, FilterSpec, FilterStage, HasRoomParams, HashDepth,
         HashDepths, LeastCostParams, Needs, PickSpec, PickStage, ProfileSpec, ScoreSpec,
-        ScoreStage, SpecError, Unreported, ViewSpec, COST_PARAMETER_LIMIT, MAX_SAMPLE,
+        ScoreStage, SpecError, Unreported, ViewSpec, Written, COST_PARAMETER_LIMIT, MAX_SAMPLE,
         RELATIVE_MARGIN_LIMIT, SAMPLING_PICKERS, TYPED_PICKERS,
     },
     engine::framework::{Filter, Picker, Profile, Scorer, WeightedScorer},
@@ -339,18 +340,27 @@ fn gates_of(p: &ProfileSpec, view: &ViewSpec) -> Gates {
 /// The least a send to a holder counts in the profile's count of sends
 /// ([`SentSettings::uncached_floor`]): `Some` where a `prefix-affinity`
 /// entry of the profile writes `spill.uncached_credit: true`. It is the
-/// mean prefill the profile's `least-load` entry writes, the last such
-/// entry's where several write one, and the parameter's default where
-/// none does: the classic policy floors the credit at its load scorer's
-/// mean prefill. A profile that writes the word and holds no reader of the
-/// count builds no count, and the word does nothing there.
+/// profile's mean prefill ([`mean_prefill`]): the classic policy floors
+/// the credit at its load scorer's mean prefill. A profile that writes the
+/// word and holds no reader of the count builds no count, and the word
+/// does nothing there.
 fn uncached_floor(p: &ProfileSpec) -> Option<u32> {
     credited_at(p)?;
+    Some(mean_prefill(p))
+}
+
+/// The mean prefill the profile's `least-load` entry writes, the last such
+/// entry's where several write one, and the parameter's default where
+/// none does: the floor of a count that credits a send's remainder. It is
+/// the floor of the profile's own count ([`uncached_floor`]), and of the
+/// count an admission's load limit reads `sent.uncached_tokens` from, where the
+/// side's first binding names the profile.
+pub(super) fn mean_prefill(p: &ProfileSpec) -> u32 {
     let mean = p.score.iter().rev().find_map(|entry| match entry {
         ScoreSpec::Params(ScoreStage::LeastLoad(params)) => params.mean_prefill_tokens,
         _ => None,
     });
-    Some(mean.unwrap_or(DEFAULT_MEAN_PREFILL_TOKENS))
+    mean.unwrap_or(DEFAULT_MEAN_PREFILL_TOKENS)
 }
 
 /// The place among the profile's scorers of the `prefix-affinity` entry
@@ -777,39 +787,42 @@ fn filter_of(
     }
 }
 
-/// One worker's capacity as the field `capacity` under `at` writes it: a
+/// One worker's capacity as the field `field` under `at` writes it: a
 /// finite number above zero, or a signal the document declares, with its
 /// column. Under a signal the number is that of a capacity of one: a
-/// row's value scales it. The rule of `has-room` and an admission's line
-/// write the field alike.
+/// row's value scales it. The rule of `has-room` and an admission's load
+/// limit each write the field `capacity_per_worker`: the two hold one
+/// value alike.
 pub(super) fn capacity_of(
     capacity: &Capacity,
     signals: &[SignalColumn],
     at: &At,
+    field: &str,
 ) -> Result<(f64, Option<SignalColumn>), SpecError> {
     match capacity {
         Capacity::Fixed(capacity) if capacity.is_finite() && *capacity > 0.0 => {
             Ok((*capacity, None))
         }
-        Capacity::Fixed(capacity) => {
-            Err(at.bad("capacity", capacity, "a finite number above zero"))
-        }
+        Capacity::Fixed(capacity) => Err(at.bad(field, capacity, "a finite number above zero")),
         // A name is a declared signal's: no field of this build holds a
         // capacity.
         Capacity::Field(name) => match signal_named(name) {
             Some(signal) => {
                 let column = column_named(signals, signal)
-                    .ok_or_else(|| at.bad("capacity", name, "a signal the document declares"))?;
+                    .ok_or_else(|| at.bad(field, name, "a signal the document declares"))?;
                 Ok((1.0, Some(column.clone())))
             }
-            None => Err(at.bad("capacity", name, "a declared signal, written signal.<name>")),
+            None => Err(at.bad(field, name, "a declared signal, written signal.<name>")),
         },
     }
 }
 
 /// Check the rule's parameters while resolving the field names into
 /// readers and the signals' names into their columns. Only a term that
-/// reads sends makes the profile's count.
+/// reads sends makes the profile's count. A rule that still writes the
+/// word `capacity` is refused first, by that word's own path: its author
+/// is told where the word is written now, never that the new word is
+/// unset.
 fn has_room_of(
     p: &HasRoomParams,
     signals: &[SignalColumn],
@@ -817,6 +830,9 @@ fn has_room_of(
     max_age_ms: Option<u64>,
     at: &At,
 ) -> Result<Box<dyn Filter>, SpecError> {
+    if let Some(Written(written)) = &p.capacity {
+        return Err(at.bad("capacity", written, CAPACITY_LEFT));
+    }
     // The first name, in name order, which is the map's own: a rule that
     // comes to read nothing of a worker is refused by it.
     let Some(first) = p.used.keys().next().map(String::as_str) else {
@@ -850,7 +866,10 @@ fn has_room_of(
             None => request_tokens = coefficient,
         }
     }
-    let (capacity, capacity_signal) = capacity_of(&p.capacity, signals, at)?;
+    // The word has no default: a rule that leaves it out is refused here.
+    let capacity = p.capacity_per_worker.as_ref();
+    let capacity = capacity.ok_or_else(|| at.bad("capacity_per_worker", UNSET, NO_CAPACITY))?;
+    let (capacity, capacity_signal) = capacity_of(capacity, signals, at, "capacity_per_worker")?;
     // Under a capacity that is a number, the request's own values alone are
     // one answer for every row: such a rule reads nothing of a worker, and
     // it keeps every row or steps aside. A signal in the sum reads a worker,
@@ -1124,6 +1143,7 @@ pub(super) fn check_profile(
         ttl_ms: p.sent_ttl_ms,
         report_delay_ms: p.sent_report_delay_ms,
         uncached_floor: uncached_floor(p),
+        credits_text: false,
     };
     // The profile's count of sends, made where a stage's factory first
     // asks for it: a filter's may, ahead of any scorer's. An earlier

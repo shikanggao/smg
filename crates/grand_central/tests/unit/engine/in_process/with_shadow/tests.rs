@@ -54,7 +54,7 @@ use crate::{
         records::worker_id,
         sticky_sessions::SessionVerdict,
         view::{
-            AffinityHolder, AffinityRows, Candidate, Constraints, Identity, Phase, PoolFacts,
+            AffinityHolder, AffinityRows, Candidate, Cap, Constraints, Identity, Phase, PoolFacts,
             RequestFacts, TreeMatch, WorkerId,
         },
     },
@@ -738,6 +738,7 @@ fn what_a_shadow_said_names_its_binding_its_kind_and_its_first_target() {
         None,
         now,
         word,
+        single::Unstepped,
     );
     // The shadow's picker takes the row behind the live pick's: the live
     // pick's alternate.
@@ -1348,6 +1349,7 @@ fn a_shadow_runs_beside_the_rows_a_requests_host_named() {
         thin: false,
         mean_in_flight: None,
         tree: Some(TreeMatch::head(matched, 256)),
+        cap: Cap::Unsaid,
     };
     let mut asked = request(7);
     asked.facts.named = Some(named(&holders[..1], 64));
@@ -1417,6 +1419,7 @@ fn a_shadow_under_a_sessions_rule_moves_no_session_pin() {
             tokens_in: 0,
             tokens_out: 0,
             duration_micros: 0,
+            tokens_cached: 0,
         },
         now,
     );
